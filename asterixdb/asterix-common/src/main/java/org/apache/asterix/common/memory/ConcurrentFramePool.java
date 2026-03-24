@@ -88,14 +88,7 @@ public class ConcurrentFramePool {
     }
 
     private ByteBuffer doGet(int bufferSize) throws HyracksDataException {
-        // Subscribers have higher priority
-        if (bufferSize % defaultFrameSize != 0) {
-            throw new HyracksDataException(ERROR_INVALID_FRAME_SIZE);
-        }
-        int multiplier = bufferSize / defaultFrameSize;
-        if (multiplier > budget) {
-            throw new HyracksDataException(ERROR_LARGER_THAN_BUDGET_REQUEST);
-        }
+        int multiplier = validateBufferSize(bufferSize);
         if (handedOut + multiplier <= budget) {
             handedOut += multiplier;
             ArrayDeque<ByteBuffer> largeFramesPool = largeFramesPools.get(multiplier);
@@ -116,6 +109,17 @@ public class ConcurrentFramePool {
                     + ", Requested = " + multiplier);
         }
         return null;
+    }
+
+    private int validateBufferSize(int bufferSize) throws HyracksDataException {
+        if (bufferSize % defaultFrameSize != 0) {
+            throw new HyracksDataException(ERROR_INVALID_FRAME_SIZE);
+        }
+        int multiplier = bufferSize / defaultFrameSize;
+        if (multiplier > budget) {
+            throw new HyracksDataException(ERROR_LARGER_THAN_BUDGET_REQUEST);
+        }
+        return multiplier;
     }
 
     public synchronized ByteBuffer get(int bufferSize) throws HyracksDataException {
@@ -197,11 +201,20 @@ public class ConcurrentFramePool {
     }
 
     public synchronized void release(ByteBuffer buffer) throws HyracksDataException {
+        reclaim(buffer);
+        processSubscribers();
+    }
+
+    private void reclaim(ByteBuffer buffer) {
         int multiples = buffer.capacity() / defaultFrameSize;
         handedOut -= multiples;
         if (DEBUG) {
             LOGGER.info("Releasing " + multiples + " frames. Remaining frames = " + remaining());
         }
+        returnToPool(buffer, multiples);
+    }
+
+    private void returnToPool(ByteBuffer buffer, int multiples) {
         if (multiples == 1) {
             pool.add(buffer);
         } else {
@@ -212,6 +225,9 @@ public class ConcurrentFramePool {
             }
             largeFramesPool.push(buffer);
         }
+    }
+
+    private void processSubscribers() throws HyracksDataException {
         // check subscribers
         while (!subscribers.isEmpty()) {
             FrameAction frameAction = subscribers.peek();
@@ -236,9 +252,8 @@ public class ConcurrentFramePool {
                 } catch (Exception e) {
                     LOGGER.log(Level.ERROR, "Error while attempting to answer a subscription. Buffer will be reclaimed",
                             e);
-                    // TODO(amoudi): Add test cases and get rid of recursion
                     if (handedOut == handedOutBeforeCall) {
-                        release(freeBuffer);
+                        reclaim(freeBuffer);
                     }
                     throw e;
                 } finally {
@@ -261,6 +276,7 @@ public class ConcurrentFramePool {
     }
 
     public synchronized boolean subscribe(FrameAction frameAction) throws HyracksDataException {
+        validateBufferSize(frameAction.getSize());
         // check if subscribers are empty?
         if (subscribers.isEmpty()) {
             ByteBuffer buffer;
@@ -274,11 +290,6 @@ public class ConcurrentFramePool {
                 frameAction.call(buffer);
                 // There is no need to subscribe. perform action and return false
                 return false;
-            }
-        } else {
-            int multiplier = frameAction.getSize() / defaultFrameSize;
-            if (multiplier > budget) {
-                throw new HyracksDataException(ERROR_LARGER_THAN_BUDGET_REQUEST);
             }
         }
         // none of the above, add to subscribers and return true

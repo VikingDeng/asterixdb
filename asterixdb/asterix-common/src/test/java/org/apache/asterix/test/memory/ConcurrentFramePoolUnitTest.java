@@ -376,6 +376,22 @@ public class ConcurrentFramePoolUnitTest extends TestCase {
     }
 
     @org.junit.Test
+    public void testInvalidFrameSizeRequest() {
+        HyracksDataException hde = null;
+        try {
+            ConcurrentFramePool fmm = new ConcurrentFramePool("TestNode", DEFAULT_FRAME_SIZE * 16, DEFAULT_FRAME_SIZE);
+            fmm.get(DEFAULT_FRAME_SIZE + 1);
+        } catch (HyracksDataException e) {
+            hde = e;
+        } catch (Throwable th) {
+            th.printStackTrace();
+            Assert.fail(th.getMessage());
+        }
+        Assert.assertNotNull(hde);
+        Assert.assertNull(cause);
+    }
+
+    @org.junit.Test
     public void testLargerThanBudgetSubscribe() {
         HyracksDataException hde = null;
         try {
@@ -391,6 +407,55 @@ public class ConcurrentFramePoolUnitTest extends TestCase {
             Assert.fail(th.getMessage());
         }
         Assert.assertNotNull(hde);
+        Assert.assertNull(cause);
+    }
+
+    @org.junit.Test
+    public void testInvalidFrameSizeSubscribeWhileSubscribersExist() {
+        HyracksDataException hde = null;
+        ConcurrentFramePool fmm = new ConcurrentFramePool("TestNode", DEFAULT_FRAME_SIZE, DEFAULT_FRAME_SIZE);
+        try {
+            ByteBuffer allocated = fmm.get();
+            Assert.assertNotNull(allocated);
+            FrameAction firstSubscriber = new FrameAction();
+            firstSubscriber.setFrame(ByteBuffer.allocate(DEFAULT_FRAME_SIZE));
+            Assert.assertTrue(fmm.subscribe(firstSubscriber));
+
+            FrameAction invalidSubscriber = new FrameAction();
+            invalidSubscriber.setFrame(ByteBuffer.allocate(DEFAULT_FRAME_SIZE + 1));
+            fmm.subscribe(invalidSubscriber);
+        } catch (HyracksDataException e) {
+            hde = e;
+        } catch (Throwable th) {
+            th.printStackTrace();
+            Assert.fail(th.getMessage());
+        }
+        Assert.assertNotNull(hde);
+        Assert.assertEquals(1, fmm.getSubscribers().size());
+        Assert.assertNull(cause);
+    }
+
+    @org.junit.Test
+    public void testSubscriberFailureReclaimsBufferWithoutRecursion() throws HyracksDataException {
+        ConcurrentFramePool fmm = new ConcurrentFramePool("TestNode", DEFAULT_FRAME_SIZE, DEFAULT_FRAME_SIZE);
+        ByteBuffer allocated = fmm.get();
+        Assert.assertNotNull(allocated);
+        ThrowingFrameAction throwingFrameAction = new ThrowingFrameAction();
+        throwingFrameAction.setFrame(ByteBuffer.allocate(DEFAULT_FRAME_SIZE));
+        Assert.assertTrue(fmm.subscribe(throwingFrameAction));
+
+        RuntimeException failure = null;
+        try {
+            fmm.release(allocated);
+        } catch (RuntimeException e) {
+            failure = e;
+        }
+
+        Assert.assertNotNull(failure);
+        Assert.assertEquals("boom", failure.getMessage());
+        Assert.assertEquals(0, fmm.getSubscribers().size());
+        Assert.assertEquals(1, fmm.remaining());
+        Assert.assertNotNull(fmm.get());
         Assert.assertNull(cause);
     }
 
@@ -605,6 +670,13 @@ public class ConcurrentFramePoolUnitTest extends TestCase {
             } catch (Throwable th) {
                 this.cause = th;
             }
+        }
+    }
+
+    private static class ThrowingFrameAction extends FrameAction {
+        @Override
+        public void call(ByteBuffer freeFrame) {
+            throw new RuntimeException("boom");
         }
     }
 }
